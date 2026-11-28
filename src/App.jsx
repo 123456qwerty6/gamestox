@@ -256,11 +256,31 @@ const INITIAL_GAMES = [
 
 const calcPrice = (players) => Number(Math.max(0.5, players / 1000).toFixed(2));
 
-function InteractiveRealChart({ realHistory, avgBuyPrice, livePrice }) {
+const getTodayKey = () => new Date().toISOString().slice(0, 10);
+
+const formatTimeAgo = (ts) => {
+  if (!ts) return '';
+  const diffMin = Math.max(0, Math.floor((Date.now() - ts) / 60000));
+  if (diffMin < 1) return 'just now';
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return `${Math.floor(diffHr / 24)}d ago`;
+};
+
+function InteractiveRealChart({ realHistory, hourlyHistory, avgBuyPrice, livePrice }) {
   const [selectedIndex, setSelectedIndex] = useState(null);
   const [chartMode, setChartMode] = useState('price');
+  const [timeframe, setTimeframe] = useState('1D');
 
-  if (!realHistory || realHistory.length === 0) {
+  const sourceSeries =
+    timeframe === '1D'
+      ? (realHistory || []).slice(-288)
+      : hourlyHistory && hourlyHistory.length > 1
+      ? hourlyHistory.slice(timeframe === '1W' ? -168 : -720)
+      : (realHistory || []).slice(-288);
+
+  if (!sourceSeries || sourceSeries.length === 0) {
     return (
       <div
         style={{
@@ -276,14 +296,13 @@ function InteractiveRealChart({ realHistory, avgBuyPrice, livePrice }) {
     );
   }
 
-  const recent24h = realHistory.slice(-288);
   const series =
-    recent24h.length === 1
+    sourceSeries.length === 1
       ? [
-          { ...recent24h[0], timeLabel: `${recent24h[0].timeLabel} (Start)` },
-          { ...recent24h[0], timeLabel: `${recent24h[0].timeLabel} (Latest)` },
+          { ...sourceSeries[0], timeLabel: `${sourceSeries[0].timeLabel} (Start)` },
+          { ...sourceSeries[0], timeLabel: `${sourceSeries[0].timeLabel} (Latest)` },
         ]
-      : recent24h;
+      : sourceSeries;
 
   const width = 700;
   const height = 220;
@@ -294,13 +313,26 @@ function InteractiveRealChart({ realHistory, avgBuyPrice, livePrice }) {
   const chartW = width - padLeft - padRight;
   const chartH = height - padTop - padBottom;
 
-  const primaryValues = series.map((d, idx) => {
+  const rawPrimary = series.map((d, idx) => {
     if (chartMode === 'price') {
       if (idx === series.length - 1 && livePrice > 0) return livePrice;
       return calcPrice(d.fairPlayers ?? d.rollingAvg ?? d.players);
     }
     return d.players;
   });
+
+  // Exponential smoothing on price line to eliminate 5-minute sawtooth noise
+  const primaryValues =
+    chartMode === 'price'
+      ? rawPrimary.reduce((acc, val, i) => {
+          if (i === 0 || i === rawPrimary.length - 1) {
+            acc.push(val);
+          } else {
+            acc.push(Number((0.35 * val + 0.65 * acc[i - 1]).toFixed(2)));
+          }
+          return acc;
+        }, [])
+      : rawPrimary;
 
   const yesterdayValues =
     chartMode === 'compare'
@@ -333,10 +365,12 @@ function InteractiveRealChart({ realHistory, avgBuyPrice, livePrice }) {
     yestVal: yesterdayValues[i] ?? null,
     livePlayers: d.players,
     price:
-      i === series.length - 1 && livePrice > 0
+      chartMode === 'price'
+        ? primaryValues[i]
+        : i === series.length - 1 && livePrice > 0
         ? livePrice
         : calcPrice(d.fairPlayers ?? d.rollingAvg ?? d.players),
-    timeLabel: d.timeLabel,
+    timeLabel: d.timeLabel || (d.ts ? new Date(d.ts).toLocaleDateString() : ''),
   }));
 
   const linePath = coords.map((c, i) => `${i === 0 ? 'M' : 'L'} ${c.x} ${c.y}`).join(' ');
@@ -377,6 +411,8 @@ function InteractiveRealChart({ realHistory, avgBuyPrice, livePrice }) {
   const formatAxis = (v) =>
     chartMode === 'price' ? `$${v.toFixed(2)}` : `${(v / 1000).toFixed(0)}k`;
 
+  const hasMultiWeekData = hourlyHistory && hourlyHistory.length > 24;
+
   return (
     <div>
       <div
@@ -385,15 +421,15 @@ function InteractiveRealChart({ realHistory, avgBuyPrice, livePrice }) {
           justifyContent: 'space-between',
           alignItems: 'center',
           flexWrap: 'wrap',
-          gap: '10px',
-          marginBottom: '12px',
+          gap: '8px',
+          marginBottom: '10px',
         }}
       >
         <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
           {[
-            { id: 'price', label: '📈 Stock Price' },
-            { id: 'compare', label: '⚔️ Today vs. Yesterday' },
-            { id: 'live', label: '👥 Live Players' },
+            { id: 'price', label: '📈 Price' },
+            { id: 'compare', label: '⚔️ vs. Yesterday' },
+            { id: 'live', label: '👥 Players' },
           ].map((tab) => (
             <button
               key={tab.id}
@@ -402,12 +438,12 @@ function InteractiveRealChart({ realHistory, avgBuyPrice, livePrice }) {
                 setSelectedIndex(null);
               }}
               style={{
-                padding: '6px 12px',
+                padding: '6px 10px',
                 borderRadius: '6px',
                 border: chartMode === tab.id ? '1px solid #58a6ff' : '1px solid #30363d',
                 background: chartMode === tab.id ? '#1f2937' : '#0d1117',
                 color: chartMode === tab.id ? '#58a6ff' : '#8b949e',
-                fontSize: '0.8rem',
+                fontSize: '0.78rem',
                 fontWeight: 700,
                 cursor: 'pointer',
               }}
@@ -417,47 +453,79 @@ function InteractiveRealChart({ realHistory, avgBuyPrice, livePrice }) {
           ))}
         </div>
 
-        <div style={{ fontSize: '0.8rem', color: '#8b949e' }}>
-          {selectedIndex !== null ? `📌 ${activePt.timeLabel}` : `🟢 Latest (${activePt.timeLabel})`}
+        <div style={{ display: 'flex', gap: '4px' }}>
+          {['1D', '1W', '1M'].map((tf) => (
+            <button
+              key={tf}
+              onClick={() => {
+                setTimeframe(tf);
+                setSelectedIndex(null);
+              }}
+              style={{
+                padding: '5px 10px',
+                borderRadius: '6px',
+                border: timeframe === tf ? '1px solid #3fb950' : '1px solid #30363d',
+                background: timeframe === tf ? 'rgba(63, 185, 80, 0.14)' : '#0d1117',
+                color: timeframe === tf ? '#3fb950' : '#8b949e',
+                fontSize: '0.76rem',
+                fontWeight: 800,
+                cursor: 'pointer',
+              }}
+            >
+              {tf}
+            </button>
+          ))}
         </div>
       </div>
 
-      <div style={{ display: 'flex', alignItems: 'baseline', gap: '14px', flexWrap: 'wrap', marginBottom: '8px' }}>
-        {chartMode === 'price' && (
-          <>
-            <span style={{ fontSize: '1.45rem', fontWeight: 800, color: '#f0f6fc' }}>
-              ${activePt.price.toFixed(2)}
-            </span>
-            <span style={{ fontSize: '0.9rem', color: '#8b949e' }}>
-              👥 {activePt.livePlayers.toLocaleString()} live players
-            </span>
-          </>
-        )}
-
-        {chartMode === 'compare' && (
-          <>
-            <span style={{ fontSize: '1.25rem', fontWeight: 800, color: '#f0f6fc' }}>
-              Today: {activePt.livePlayers.toLocaleString()}
-            </span>
-            {activePt.yestVal ? (
-              <span style={{ fontSize: '0.95rem', color: isPositive ? '#3fb950' : '#f85149', fontWeight: 700 }}>
-                vs. Yesterday: {activePt.yestVal.toLocaleString()} (
-                {(((activePt.livePlayers - activePt.yestVal) / activePt.yestVal) * 100).toFixed(1)}%)
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: '10px', marginBottom: '8px' }}>
+        <div style={{ display: 'flex', alignItems: 'baseline', gap: '12px', flexWrap: 'wrap' }}>
+          {chartMode === 'price' && (
+            <>
+              <span style={{ fontSize: '1.45rem', fontWeight: 800, color: '#f0f6fc' }}>
+                ${activePt.price.toFixed(2)}
               </span>
-            ) : (
-              <span style={{ fontSize: '0.85rem', color: '#d29922' }}>
-                Collecting 24h baseline for yesterday's dotted line...
+              <span style={{ fontSize: '0.9rem', color: '#8b949e' }}>
+                👥 {activePt.livePlayers.toLocaleString()} live players
               </span>
-            )}
-          </>
-        )}
+            </>
+          )}
 
-        {chartMode === 'live' && (
-          <span style={{ fontSize: '1.35rem', fontWeight: 800, color: '#f0f6fc' }}>
-            👥 {activePt.livePlayers.toLocaleString()} live concurrent players
-          </span>
-        )}
+          {chartMode === 'compare' && (
+            <>
+              <span style={{ fontSize: '1.25rem', fontWeight: 800, color: '#f0f6fc' }}>
+                Today: {activePt.livePlayers.toLocaleString()}
+              </span>
+              {activePt.yestVal ? (
+                <span style={{ fontSize: '0.95rem', color: isPositive ? '#3fb950' : '#f85149', fontWeight: 700 }}>
+                  vs. Yesterday: {activePt.yestVal.toLocaleString()} (
+                  {(((activePt.livePlayers - activePt.yestVal) / activePt.yestVal) * 100).toFixed(1)}%)
+                </span>
+              ) : (
+                <span style={{ fontSize: '0.85rem', color: '#d29922' }}>
+                  Collecting 24h baseline for yesterday's dotted line...
+                </span>
+              )}
+            </>
+          )}
+
+          {chartMode === 'live' && (
+            <span style={{ fontSize: '1.35rem', fontWeight: 800, color: '#f0f6fc' }}>
+              👥 {activePt.livePlayers.toLocaleString()} live concurrent players
+            </span>
+          )}
+        </div>
+
+        <div style={{ fontSize: '0.78rem', color: '#8b949e' }}>
+          {selectedIndex !== null ? `📌 ${activePt.timeLabel}` : `🟢 ${activePt.timeLabel}`}
+        </div>
       </div>
+
+      {timeframe !== '1D' && !hasMultiWeekData && (
+        <div style={{ fontSize: '0.76rem', color: '#d29922', marginBottom: '6px' }}>
+          ⏳ Building {timeframe} history—chart expands automatically as each new hour is recorded.
+        </div>
+      )}
 
       <svg
         viewBox={`0 0 ${width} ${height}`}
@@ -570,7 +638,7 @@ function InteractiveRealChart({ realHistory, avgBuyPrice, livePrice }) {
         <span>
           {chartMode === 'compare'
             ? 'Solid = Today • Dotted = Same Time Yesterday'
-            : 'Hover or click any point to inspect'}
+            : `${timeframe} Smoothed Chart • Hover or tap to inspect`}
         </span>
         <span>{series[series.length - 1]?.timeLabel}</span>
       </div>
@@ -608,7 +676,7 @@ function HowItWorksModal({ onClose }) {
             <strong>2. Now vs. Yesterday Pricing:</strong> Instead of letting people cheat by buying at 3 AM and selling at 7 PM, prices compare <strong>right now</strong> against the <strong>exact same time yesterday</strong>. If a game beats yesterday's pace (new update, weekend surge, viral stream), its stock jumps immediately.
           </p>
           <p>
-            <strong>3. Compete with Friends:</strong> Everyone starts with <strong>$10,000</strong> in virtual cash. Add friends by their Trader Name to track their portfolios and climb the Global Leaderboard.
+            <strong>3. Daily Call (+$250 Bonus):</strong> Once per day on the Market tab, predict whether a game's price will be <strong>Higher</strong> or <strong>Lower</strong> 24 hours later to earn +$250 and build your streak.
           </p>
           <p style={{ fontSize: '0.82rem', color: '#8b949e', borderTop: '1px solid #21262d', paddingTop: '10px' }}>
             🚧 <strong>Beta Notice:</strong> GameStox is currently in Beta. Wallets and leaderboards may be reset before v1.0.
@@ -782,12 +850,19 @@ export default function App() {
   const [toast, setToast] = useState(null);
 
   const [historyMap, setHistoryMap] = useState({});
+  const [hourlyMap, setHourlyMap] = useState({});
   const [cash, setCash] = useState(10000);
   const [portfolio, setPortfolio] = useState({});
   const [displayName, setDisplayName] = useState('');
   const [friendIds, setFriendIds] = useState([]);
   const [friendsData, setFriendsData] = useState({});
   const [allUsers, setAllUsers] = useState([]);
+  const [recentTrades, setRecentTrades] = useState([]);
+
+  // Daily Call state
+  const [dailyCall, setDailyCall] = useState(null);
+  const [callStreak, setCallStreak] = useState(0);
+  const [callGameId, setCallGameId] = useState('cs2');
 
   const [friendSearch, setFriendSearch] = useState('');
   const [friendMsg, setFriendMsg] = useState('');
@@ -795,6 +870,7 @@ export default function App() {
   const [nameMsg, setNameMsg] = useState('');
 
   const [activeTab, setActiveTab] = useState('market');
+  const [leaderboardScope, setLeaderboardScope] = useState('global');
   const [filter, setFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState('default');
@@ -807,7 +883,7 @@ export default function App() {
     setToast({ message, type });
     setTimeout(() => {
       setToast((prev) => (prev?.message === message ? null : prev));
-    }, 3000);
+    }, 3200);
   };
 
   useEffect(() => {
@@ -828,6 +904,9 @@ export default function App() {
       setFriendIds([]);
       setFriendsData({});
       setAllUsers([]);
+      setRecentTrades([]);
+      setDailyCall(null);
+      setCallStreak(0);
       return;
     }
 
@@ -846,6 +925,8 @@ export default function App() {
             cash: 10000,
             portfolio: {},
             friends: [],
+            recentTrades: [],
+            callStreak: 0,
             createdAt: Date.now(),
           });
         } else if (!snap.data().nameLower) {
@@ -866,6 +947,9 @@ export default function App() {
             setDisplayName(currentName);
             setNewNameInput((prev) => (prev === '' ? currentName : prev));
             setFriendIds(Array.isArray(data.friends) ? data.friends : []);
+            setRecentTrades(Array.isArray(data.recentTrades) ? data.recentTrades : []);
+            setDailyCall(data.dailyCall || null);
+            setCallStreak(typeof data.callStreak === 'number' ? data.callStreak : 0);
           }
         });
       } catch (err) {
@@ -914,6 +998,7 @@ export default function App() {
   useEffect(() => {
     const unsubscribe = onSnapshot(collection(db, 'market'), (snapshot) => {
       const nextMap = {};
+      const nextHourly = {};
       let latestTimestamp = 0;
 
       snapshot.forEach((docSnap) => {
@@ -921,12 +1006,16 @@ export default function App() {
         if (Array.isArray(data.history)) {
           nextMap[docSnap.id] = data.history;
         }
+        if (Array.isArray(data.hourlyHistory)) {
+          nextHourly[docSnap.id] = data.hourlyHistory;
+        }
         if (data.updatedAt && data.updatedAt > latestTimestamp) {
           latestTimestamp = data.updatedAt;
         }
       });
 
       setHistoryMap(nextMap);
+      setHourlyMap(nextHourly);
       if (latestTimestamp > 0) {
         setLastUpdated(new Date(latestTimestamp).toLocaleTimeString());
       }
@@ -938,6 +1027,7 @@ export default function App() {
 
   const enrichedGames = INITIAL_GAMES.map((g) => {
     const playersHistory = historyMap[g.id] || [];
+    const hourlyHistory = hourlyMap[g.id] || [];
     const len = playersHistory.length;
     const latestEntry = len > 0 ? playersHistory[len - 1] : null;
     const recent24h = playersHistory.slice(-288);
@@ -964,8 +1054,57 @@ export default function App() {
       changePct = Number((((price - openPrice) / openPrice) * 100).toFixed(2));
     }
 
-    return { ...g, playersHistory, currentPlayers, yesterdayPlayers, price, changePct };
+    return {
+      ...g,
+      playersHistory,
+      hourlyHistory,
+      currentPlayers,
+      yesterdayPlayers,
+      price,
+      changePct,
+    };
   });
+
+  // Auto-settle expired Daily Call once 24 hours have passed
+  useEffect(() => {
+    if (!user || !dailyCall || dailyCall.settled || isLoading) return;
+    if (Date.now() < dailyCall.settlesAt) return;
+
+    const targetGame = enrichedGames.find((g) => g.id === dailyCall.gameId);
+    if (!targetGame || targetGame.price <= 0) return;
+
+    const won =
+      (dailyCall.direction === 'up' && targetGame.price > dailyCall.startPrice) ||
+      (dailyCall.direction === 'down' && targetGame.price < dailyCall.startPrice);
+
+    const bonus = won ? 250 : 0;
+    const nextCash = Number((cash + bonus).toFixed(2));
+    const nextStreak = won ? callStreak + 1 : 0;
+
+    updateDoc(doc(db, 'users', user.uid), {
+      cash: nextCash,
+      callStreak: nextStreak,
+      dailyCall: {
+        ...dailyCall,
+        settled: true,
+        won,
+        endPrice: targetGame.price,
+      },
+      updatedAt: Date.now(),
+    }).then(() => {
+      if (won) {
+        showToast(
+          `🎯 Daily Call HIT on ${dailyCall.ticker}! +$250.00 bonus (Streak: ${nextStreak})`,
+          'buy'
+        );
+      } else {
+        showToast(
+          `Daily Call missed on ${dailyCall.ticker} ($${dailyCall.startPrice.toFixed(2)} → $${targetGame.price.toFixed(2)})`,
+          'sell'
+        );
+      }
+    });
+  }, [user, dailyCall, isLoading, enrichedGames]);
 
   const holdingsList = Object.entries(portfolio)
     .filter(([, data]) => data.shares > 0.0001)
@@ -1023,9 +1162,30 @@ export default function App() {
         investedValue: fInvested,
         netWorth: fCash + fInvested,
         holdings: fHoldings,
+        callStreak: f.callStreak || 0,
       };
     })
     .sort((a, b) => b.netWorth - a.netWorth);
+
+  // Live Friend Activity Feed ("Tape") combining your trades + friends' trades
+  const friendActivityFeed = [
+    ...(user
+      ? recentTrades.map((t) => ({
+          ...t,
+          traderName: `${displayName || 'You'} (You)`,
+          isMe: true,
+        }))
+      : []),
+    ...Object.values(friendsData).flatMap((f) =>
+      (Array.isArray(f.recentTrades) ? f.recentTrades : []).map((t) => ({
+        ...t,
+        traderName: f.displayName || 'Friend',
+        isMe: false,
+      }))
+    ),
+  ]
+    .sort((a, b) => (b.ts || 0) - (a.ts || 0))
+    .slice(0, 12);
 
   const leaderboardList = allUsers
     .map((u) => {
@@ -1057,9 +1217,15 @@ export default function App() {
         netWorth,
         returnPct,
         topGame,
+        callStreak: u.callStreak || 0,
       };
     })
     .sort((a, b) => b.netWorth - a.netWorth);
+
+  const displayedLeaderboard =
+    leaderboardScope === 'friends' && user
+      ? leaderboardList.filter((t) => t.uid === user.uid || friendIds.includes(t.uid))
+      : leaderboardList;
 
   const selectedGame = enrichedGames.find((g) => g.id === selectedGameId);
   const selectedHolding = selectedGameId ? portfolio[selectedGameId] : null;
@@ -1068,14 +1234,55 @@ export default function App() {
       ? selectedHolding.totalCost / selectedHolding.shares
       : null;
 
-  const saveUserState = async (nextCash, nextPortfolio) => {
+  const saveUserState = async (nextCash, nextPortfolio, tradeEntry = null) => {
     if (!user) return;
     const userDocRef = doc(db, 'users', user.uid);
+    const nextTrades = tradeEntry
+      ? [tradeEntry, ...recentTrades].slice(0, 10)
+      : recentTrades;
+
+    if (tradeEntry) setRecentTrades(nextTrades);
+
     await updateDoc(userDocRef, {
       cash: nextCash,
       portfolio: nextPortfolio,
+      recentTrades: nextTrades,
       updatedAt: Date.now(),
     });
+  };
+
+  const handleDailyCall = async (direction) => {
+    if (!user) {
+      setShowAuthModal(true);
+      return;
+    }
+
+    const today = getTodayKey();
+    if (dailyCall?.dateKey === today) return;
+
+    const targetGame = enrichedGames.find((g) => g.id === callGameId);
+    if (!targetGame || targetGame.price <= 0) return;
+
+    const nextCall = {
+      dateKey: today,
+      gameId: targetGame.id,
+      ticker: targetGame.ticker,
+      direction,
+      startPrice: targetGame.price,
+      settlesAt: Date.now() + 24 * 60 * 60 * 1000,
+      settled: false,
+    };
+
+    setDailyCall(nextCall);
+    await updateDoc(doc(db, 'users', user.uid), {
+      dailyCall: nextCall,
+      updatedAt: Date.now(),
+    });
+
+    showToast(
+      `Locked in ${targetGame.ticker} ${direction === 'up' ? 'HIGHER ▲' : 'LOWER ▼'} from $${targetGame.price.toFixed(2)}!`,
+      'buy'
+    );
   };
 
   const handleSaveName = async (e) => {
@@ -1175,9 +1382,19 @@ export default function App() {
       },
     };
 
+    const tradeEntry = {
+      type: 'buy',
+      gameId: game.id,
+      ticker: game.ticker,
+      amount: Number(amount.toFixed(2)),
+      shares: Number(sharesBought.toFixed(3)),
+      price: game.price,
+      ts: Date.now(),
+    };
+
     setCash(nextCash);
     setPortfolio(nextPortfolio);
-    await saveUserState(nextCash, nextPortfolio);
+    await saveUserState(nextCash, nextPortfolio, tradeEntry);
     showToast(`Bought ${sharesBought.toFixed(3)} ${game.ticker} for $${amount.toFixed(2)}`, 'buy');
   };
 
@@ -1212,9 +1429,19 @@ export default function App() {
             },
     };
 
+    const tradeEntry = {
+      type: 'sell',
+      gameId: game.id,
+      ticker: game.ticker,
+      amount: Number(sellDollars.toFixed(2)),
+      shares: Number(sharesSold.toFixed(3)),
+      price: game.price,
+      ts: Date.now(),
+    };
+
     setCash(nextCash);
     setPortfolio(nextPortfolio);
-    await saveUserState(nextCash, nextPortfolio);
+    await saveUserState(nextCash, nextPortfolio, tradeEntry);
     showToast(`Sold ${sharesSold.toFixed(3)} ${game.ticker} for $${sellDollars.toFixed(2)}`, 'sell');
   };
 
@@ -1223,7 +1450,13 @@ export default function App() {
     if (!window.confirm('Reset your cash back to $10,000 and clear all shares?')) return;
     setCash(10000);
     setPortfolio({});
-    await saveUserState(10000, {});
+    setRecentTrades([]);
+    await updateDoc(doc(db, 'users', user.uid), {
+      cash: 10000,
+      portfolio: {},
+      recentTrades: [],
+      updatedAt: Date.now(),
+    });
     showToast('Wallet reset to $10,000.00', 'buy');
   };
 
@@ -1247,6 +1480,12 @@ export default function App() {
       if (sortBy === 'price') return b.price - a.price;
       return 0;
     });
+
+  const todayKey = getTodayKey();
+  const hasCalledToday = dailyCall?.dateKey === todayKey;
+  const activeCallGame = dailyCall
+    ? enrichedGames.find((g) => g.id === dailyCall.gameId)
+    : null;
 
   return (
     <div>
@@ -1382,6 +1621,111 @@ export default function App() {
       <div className="container">
         {activeTab === 'market' ? (
           <>
+            {/* Daily Up or Down Call Card */}
+            <div
+              className="summary-card"
+              style={{
+                marginBottom: '20px',
+                border: '1px solid #30363d',
+                background: 'linear-gradient(135deg, rgba(31,111,235,0.12), rgba(22,27,34,0.95))',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: '12px',
+                }}
+              >
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <h3 style={{ margin: 0, color: '#f0f6fc', fontSize: '1.05rem' }}>
+                      🎯 Daily Market Call (+$250 Bonus)
+                    </h3>
+                    {callStreak > 0 && (
+                      <span
+                        style={{
+                          fontSize: '0.75rem',
+                          fontWeight: 800,
+                          background: 'rgba(210, 153, 34, 0.2)',
+                          color: '#e3b341',
+                          padding: '2px 8px',
+                          borderRadius: '999px',
+                        }}
+                      >
+                        🔥 {callStreak} Streak
+                      </span>
+                    )}
+                  </div>
+                  <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', marginTop: '4px' }}>
+                    {!user
+                      ? 'Sign in to make a free daily prediction and win +$250 if your game beats its price in 24h.'
+                      : dailyCall && !dailyCall.settled
+                      ? `Active Call: ${dailyCall.ticker} ${
+                          dailyCall.direction === 'up' ? 'HIGHER ▲' : 'LOWER ▼'
+                        } from $${dailyCall.startPrice.toFixed(2)} • Now: $${
+                          activeCallGame?.price ? activeCallGame.price.toFixed(2) : '...'
+                        } (Settles in ${Math.max(
+                          1,
+                          Math.ceil((dailyCall.settlesAt - Date.now()) / 3600000)
+                        )}h)`
+                      : 'Pick one game and predict if its share price will be Higher or Lower 24 hours from now.'}
+                  </p>
+                </div>
+
+                {!user ? (
+                  <button className="sim-btn" onClick={() => setShowAuthModal(true)}>
+                    Sign In to Play
+                  </button>
+                ) : hasCalledToday ? (
+                  <span
+                    style={{
+                      fontSize: '0.84rem',
+                      fontWeight: 700,
+                      color: '#58a6ff',
+                      background: 'rgba(88, 166, 255, 0.12)',
+                      padding: '8px 12px',
+                      borderRadius: '8px',
+                    }}
+                  >
+                    ✓ Today's Call Locked ({dailyCall.ticker}{' '}
+                    {dailyCall.direction === 'up' ? '▲' : '▼'})
+                  </span>
+                ) : (
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                    <select
+                      className="amount-input"
+                      value={callGameId}
+                      onChange={(e) => setCallGameId(e.target.value)}
+                      style={{ marginBottom: 0, width: 'auto', minWidth: '155px', cursor: 'pointer' }}
+                    >
+                      {enrichedGames.map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {g.ticker} (${g.price.toFixed(2)})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      className="small-btn"
+                      style={{ background: '#238636', color: 'white', fontWeight: 700 }}
+                      onClick={() => handleDailyCall('up')}
+                    >
+                      ▲ Higher
+                    </button>
+                    <button
+                      className="small-btn"
+                      style={{ background: '#da3633', color: 'white', fontWeight: 700 }}
+                      onClick={() => handleDailyCall('down')}
+                    >
+                      ▼ Lower
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
             <div className="controls-row">
               <h2>24/7 Live Game Stocks {isLoading ? '(Syncing...)' : ''}</h2>
               <div className="filter-pills">
@@ -1612,13 +1956,26 @@ export default function App() {
           ) : (
             <div>
               <div className="controls-row">
-                <h2>🏆 Global Leaderboard</h2>
-                <span style={{ fontSize: '0.88rem', color: 'var(--text-muted)' }}>
-                  {leaderboardList.length} Traders • Ranked by Live Net Worth
-                </span>
+                <h2>
+                  {leaderboardScope === 'friends' ? '👥 Friends Leaderboard' : '🏆 Global Leaderboard'}
+                </h2>
+                <div className="filter-pills">
+                  <button
+                    className={`pill ${leaderboardScope === 'global' ? 'active' : ''}`}
+                    onClick={() => setLeaderboardScope('global')}
+                  >
+                    🌍 Global ({leaderboardList.length})
+                  </button>
+                  <button
+                    className={`pill ${leaderboardScope === 'friends' ? 'active' : ''}`}
+                    onClick={() => setLeaderboardScope('friends')}
+                  >
+                    👥 Friends ({friendIds.length + 1})
+                  </button>
+                </div>
               </div>
 
-              {leaderboardList.map((trader, idx) => {
+              {displayedLeaderboard.map((trader, idx) => {
                 const isMe = trader.uid === user.uid;
                 const isFriend = friendIds.includes(trader.uid);
                 const medal = idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : `#${idx + 1}`;
@@ -1638,6 +1995,18 @@ export default function App() {
                         {isMe && (
                           <span style={{ fontSize: '0.78rem', color: '#58a6ff', fontWeight: 700 }}>
                             (You)
+                          </span>
+                        )}
+                        {trader.callStreak > 0 && (
+                          <span
+                            style={{
+                              marginLeft: '6px',
+                              fontSize: '0.74rem',
+                              color: '#e3b341',
+                              fontWeight: 700,
+                            }}
+                          >
+                            🔥{trader.callStreak}
                           </span>
                         )}
                       </div>
@@ -1779,6 +2148,53 @@ export default function App() {
               </div>
             </div>
 
+            {/* Live Friend Activity Tape */}
+            {friendActivityFeed.length > 0 && (
+              <div className="summary-card" style={{ marginBottom: '22px', padding: '18px' }}>
+                <h3 style={{ marginBottom: '12px', color: '#f0f6fc' }}>
+                  📡 Live Crew Activity Feed
+                </h3>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  {friendActivityFeed.map((item, i) => (
+                    <div
+                      key={`${item.ts}-${i}`}
+                      onClick={() => item.gameId && setSelectedGameId(item.gameId)}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: '8px',
+                        padding: '8px 12px',
+                        borderRadius: '8px',
+                        background: '#0d1117',
+                        border: '1px solid #21262d',
+                        fontSize: '0.86rem',
+                        cursor: item.gameId ? 'pointer' : 'default',
+                      }}
+                    >
+                      <span>
+                        <strong>{item.traderName}</strong>{' '}
+                        <span
+                          style={{
+                            color: item.type === 'buy' ? '#3fb950' : '#f85149',
+                            fontWeight: 700,
+                          }}
+                        >
+                          {item.type === 'buy' ? 'bought' : 'sold'}
+                        </span>{' '}
+                        <strong>${item.amount?.toFixed(2)}</strong> of{' '}
+                        <strong>{item.ticker}</strong> @ ${item.price?.toFixed(2)}
+                      </span>
+                      <span style={{ fontSize: '0.78rem', color: '#8b949e' }}>
+                        {formatTimeAgo(item.ts)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {enrichedFriends.length === 0 ? (
               <div className="summary-card" style={{ textAlign: 'center', padding: '40px' }}>
                 <p style={{ color: 'var(--text-muted)' }}>
@@ -1806,7 +2222,12 @@ export default function App() {
                   >
                     <div>
                       <div style={{ fontSize: '1.2rem', fontWeight: 800 }}>
-                        #{index + 1} {f.name}
+                        #{index + 1} {f.name}{' '}
+                        {f.callStreak > 0 && (
+                          <span style={{ fontSize: '0.8rem', color: '#e3b341' }}>
+                            🔥{f.callStreak}
+                          </span>
+                        )}
                       </div>
                       <div style={{ fontSize: '0.86rem', color: 'var(--text-muted)', marginTop: '4px' }}>
                         Cash:{' '}
@@ -1919,6 +2340,7 @@ export default function App() {
             <div className="chart-box">
               <InteractiveRealChart
                 realHistory={selectedGame.playersHistory}
+                hourlyHistory={selectedGame.hourlyHistory}
                 avgBuyPrice={selectedAvgBuy}
                 livePrice={selectedGame.price}
               />
