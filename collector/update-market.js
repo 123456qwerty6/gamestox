@@ -10,6 +10,8 @@ const db = getFirestore();
 
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 const FORTY_EIGHT_HOURS_MS = 48 * 60 * 60 * 1000;
+const ONE_HOUR_MS = 60 * 60 * 1000;
+const MAX_HOURLY_POINTS = 720; // 30 days at 1 tick/hour
 
 const GAMES = [
   { id: 'fortnite', source: 'fortnite' },
@@ -115,7 +117,8 @@ async function run() {
 
     const docRef = db.collection('market').doc(game.id);
     const snap = await docRef.get();
-    const existing = snap.exists ? snap.data().history || [] : [];
+    const docData = snap.exists ? snap.data() : {};
+    const existing = docData.history || [];
 
     const recent48h = existing
       .filter((entry) => !entry.timestamp || entry.timestamp >= cutoff48h)
@@ -128,11 +131,22 @@ async function run() {
     );
 
     const yesterdayPlayers = findYesterdayPlayers(recent48h, now);
-    let fairPlayers = rolling24hAvg;
+    let rawFairPlayers = rolling24hAvg;
     if (yesterdayPlayers && yesterdayPlayers > 0) {
       const ratio = Math.max(0.5, Math.min(2.0, count / yesterdayPlayers));
-      fairPlayers = Math.round(rolling24hAvg * ratio);
+      rawFairPlayers = Math.round(rolling24hAvg * ratio);
     }
+
+    const prevTick = recent48h[recent48h.length - 1];
+    const prevFair =
+      typeof docData.fairPlayers === 'number'
+        ? docData.fairPlayers
+        : prevTick?.fairPlayers;
+
+    const fairPlayers =
+      typeof prevFair === 'number' && prevFair > 0
+        ? Math.round(0.35 * rawFairPlayers + 0.65 * prevFair)
+        : rawFairPlayers;
 
     const newTick = {
       players: count,
@@ -145,9 +159,33 @@ async function run() {
 
     const updatedHistory = [...recent48h, newTick];
 
+    const existingHourly = Array.isArray(docData.hourlyHistory)
+      ? docData.hourlyHistory
+      : [];
+    const lastHourly = existingHourly[existingHourly.length - 1];
+    const shouldAppendHourly = !lastHourly || now - (lastHourly.ts || 0) >= ONE_HOUR_MS;
+
+    const updatedHourly = shouldAppendHourly
+      ? [
+          ...existingHourly,
+          {
+            ts: now,
+            timeLabel: new Date(now).toLocaleDateString('en-US', {
+              month: 'short',
+              day: 'numeric',
+              hour: '2-digit',
+              timeZone: 'Asia/Jerusalem',
+            }),
+            players: count,
+            fairPlayers,
+          },
+        ].slice(-MAX_HOURLY_POINTS)
+      : existingHourly;
+
     await docRef.set(
       {
         history: updatedHistory,
+        hourlyHistory: updatedHourly,
         livePlayers: count,
         rolling24hPlayers: rolling24hAvg,
         fairPlayers,
@@ -156,7 +194,9 @@ async function run() {
       { merge: true }
     );
 
-    console.log(`Updated ${game.id}: live=${count}, yest=${yesterdayPlayers ?? 'n/a'}, fair=${fairPlayers}`);
+    console.log(
+      `Updated ${game.id}: live=${count}, yest=${yesterdayPlayers ?? 'n/a'}, fair=${fairPlayers} (raw=${rawFairPlayers})`
+    );
   }
 }
 
